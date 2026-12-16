@@ -73,6 +73,7 @@ CourseStatus = Literal[
     "illustrating",
     "ready",
     "failed",
+    "cancelled",
 ]
 
 

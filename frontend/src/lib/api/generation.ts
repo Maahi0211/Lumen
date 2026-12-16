@@ -16,6 +16,13 @@ export function generateCourse(
   });
 }
 
+/** Stops the background run; rejects with a 409 if none is running. */
+export function cancelGeneration(
+  courseId: string,
+): Promise<{ course_id: string; run: RunInfo | null }> {
+  return request(`/api/courses/${courseId}/cancel`, { method: "POST" });
+}
+
 export function getRunState(
   courseId: string,
   signal?: AbortSignal,

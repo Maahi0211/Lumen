@@ -155,6 +155,15 @@ async def generate_course(
     return await service.start_generation(course_id, request or GenerateRequest())
 
 
+@router.post("/{course_id}/cancel")
+async def cancel_generation(
+    course_id: str, service: CourseService = Depends(_service)
+) -> dict[str, Any]:
+    """Stop the running background generation. 409 if none is running."""
+    run = await service.cancel_generation(course_id)
+    return {"course_id": course_id, "run": run.model_dump(mode="json") if run else None}
+
+
 @router.get("/{course_id}/run")
 async def get_run_state(
     course_id: str, service: CourseService = Depends(_service)
