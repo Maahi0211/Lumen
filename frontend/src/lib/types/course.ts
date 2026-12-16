@@ -40,7 +40,8 @@ export type CourseStatus =
   | "assembling"
   | "illustrating"
   | "ready"
-  | "failed";
+  | "failed"
+  | "cancelled";
 
 export interface ChapterProgress {
   chapter_id: string;

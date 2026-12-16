@@ -27,6 +27,9 @@ export interface GenerationView {
   currentDetailIsTitle: boolean;
   finished: boolean;
   failed: boolean;
+  cancelled: boolean;
+  /** True while a background run can be cancelled. */
+  cancellable: boolean;
   /** Seconds remaining, measured by the backend from this run's own pace. */
   etaSeconds: number | null;
   /** True once the document exists - the editor can be opened from here. */
@@ -115,6 +118,8 @@ export function deriveStages(detail: CourseDetail | null): GenerationView {
       currentDetailIsTitle: false,
       finished: false,
       failed: false,
+      cancelled: false,
+      cancellable: false,
       etaSeconds: null,
       documentReady: false,
     };
@@ -126,6 +131,12 @@ export function deriveStages(detail: CourseDetail | null): GenerationView {
   const total = chapters.length;
   const failed = status === "failed" || course.run?.state === "failed";
   const running = IN_FLIGHT.includes(status) || course.run?.state === "running";
+  // Read from the run, not `status`: a restarted run is queued before the
+  // course status moves on from "cancelled".
+  const cancelled = course.run?.state === "cancelled";
+  const cancellable =
+    course.run?.mode === "background" &&
+    (course.run.state === "queued" || course.run.state === "running");
   const hasDocument = artifacts.document || course.has_document;
   /**
    * `status === "ready"` only means the last generate call returned - a partial
@@ -227,6 +238,12 @@ export function deriveStages(detail: CourseDetail | null): GenerationView {
     images,
     document,
   ];
+  if (cancelled) {
+    // Partly done stages would otherwise still read as "In Progress".
+    for (const stage of stages) {
+      if (stage.status === "active") stage.status = "pending";
+    }
+  }
 
   const percent = ready
     ? 100
@@ -250,6 +267,8 @@ export function deriveStages(detail: CourseDetail | null): GenerationView {
   let currentDetailIsTitle = false;
   if (ready) {
     currentLabel = "Course ready";
+  } else if (cancelled) {
+    currentLabel = "Generation cancelled";
   } else if (failed) {
     currentLabel = "Generation failed";
     currentDetail = course.run?.error ?? course.last_error ?? "";
@@ -271,6 +290,8 @@ export function deriveStages(detail: CourseDetail | null): GenerationView {
     currentDetailIsTitle,
     finished: ready,
     failed,
+    cancelled,
+    cancellable,
     etaSeconds: ready ? 0 : (course.run?.eta_seconds ?? null),
     documentReady: hasDocument,
   };

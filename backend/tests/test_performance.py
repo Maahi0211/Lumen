@@ -8,6 +8,7 @@ written in parallel, the run gets faster when the limit is raised.
 
 from __future__ import annotations
 
+import asyncio
 import time
 
 import pytest
@@ -234,6 +235,51 @@ async def test_background_generation_returns_immediately(service, technical_inpu
     assert reloaded.run.state == "done"
     assert reloaded.run.chapters_done == 2
     assert reloaded.run.timings
+
+
+@pytest.mark.parametrize("writing_mode", ["parallel", "sequential"])
+async def test_cancel_stops_ai_calls_and_marks_the_run(
+    slow_service, technical_input, writing_mode
+):
+    slow_service.settings.writing_mode = writing_mode
+    record = await slow_service.create_course(_wide_input(technical_input, 4))
+    planning_calls = len(slow_service.ai.calls)
+    await slow_service.start_generation(record.course_id, GenerateRequest())
+    task = slow_service._jobs[record.course_id]
+    while len(slow_service.ai.calls) == planning_calls:
+        await asyncio.sleep(0.01)
+
+    run = await slow_service.cancel_generation(record.course_id)
+    calls_at_cancel = len(slow_service.ai.calls)
+    await asyncio.sleep(0.3)  # several mock calls' worth of time
+
+    assert task.cancelled()
+    assert len(slow_service.ai.calls) == calls_at_cancel
+    assert run.state == "cancelled"
+    assert run.finished_at
+    assert slow_service.storage.load_course(record.course_id).status == "cancelled"
+
+    resumed = await slow_service.generate(
+        record.course_id, GenerateRequest(resume=True, mode="sync")
+    )
+    assert resumed.status == "ready"
+
+
+async def test_cancel_before_the_job_starts(service, technical_input):
+    record = await service.create_course(technical_input)
+    planning_calls = len(service.ai.calls)
+    await service.start_generation(record.course_id, GenerateRequest())
+
+    run = await service.cancel_generation(record.course_id)
+
+    assert run.state == "cancelled"
+    assert len(service.ai.calls) == planning_calls
+
+
+async def test_cancel_without_a_running_job_is_a_conflict(service, technical_input, client):
+    record = await service.create_course(technical_input)
+    assert client.post(f"/api/courses/{record.course_id}/cancel").status_code == 409
+    assert client.post("/api/courses/course_missing/cancel").status_code == 404
 
 
 async def test_document_exists_before_the_run_finishes(service, technical_input):

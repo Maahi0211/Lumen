@@ -127,6 +127,7 @@ rendered from — much faster than re-exporting while you iterate on styling.
 | POST | `/api/courses` | Create a course; runs the planner (`"run_planner": false` to skip) |
 | POST | `/api/courses/improve-toc` | Propose a better TOC + changes + reasoning (never applied automatically) |
 | POST | `/api/courses/{course_id}/generate` | Research → write → review → assemble → illustrate. Backgrounded by default; `{"mode":"sync"}` blocks, `{"resume":true}` continues an interrupted run |
+| POST | `/api/courses/{course_id}/cancel` | Stop the background run and mark it `cancelled` (409 if none is running) |
 | GET | `/api/courses/{course_id}/run` | Progress, ETA and timings for the current or last run |
 | GET | `/api/courses/{course_id}` | Status, progress and which artifacts exist |
 | GET | `/api/courses/{course_id}/document` | The Course Document JSON |
@@ -374,8 +375,9 @@ frontend/src/
 ## Deliberate POC limitations
 
 - Generation runs **in-process** (an asyncio task per course, state on disk). That covers timeouts, resume
-  and progress without new infrastructure, but not parallelism across machines or cancellation — that is what
-  a real queue is for, and it is deferred until there are concurrent users.
+  progress and cancellation without new infrastructure, but not parallelism across machines — that is what
+  a real queue is for, and it is deferred until there are concurrent users. Cancel only reaches a run in the
+  same process, and in Claude Code mode a `claude` CLI call already in flight runs to completion.
 - **Manual edits are not persisted.** The backend exposes exactly one document mutation — `ai-edit` — and
   no "save document" endpoint, so AI edits are stored server-side while manual ones (typing, moving,
   resizing, style changes, inserts, deletes) live only in the browser session. The editor shows a **Local

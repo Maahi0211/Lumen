@@ -29,7 +29,7 @@ from app.agents.reviewer import ReviewerAgent
 from app.agents.writer import WriterAgent, to_generated_chapter
 from app.core.concurrency import get_limiter
 from app.core.config import Settings, get_settings
-from app.core.errors import NotFoundError, ValidationFailedError
+from app.core.errors import ConflictError, NotFoundError, ValidationFailedError
 from app.core.ids import course_id as new_course_id
 from app.core.ids import document_id_for_course, new_id, utc_now_iso
 from app.core.logging import get_logger
@@ -192,8 +192,8 @@ class CourseService:
     async def _run_job(self, course_id: str, request: GenerateRequest, job_id: str) -> None:
         try:
             await self.generate(course_id, request, job_id=job_id)
-        except asyncio.CancelledError:  # pragma: no cover
-            self._patch_run(course_id, state="cancelled")
+        except asyncio.CancelledError:
+            self._mark_cancelled(course_id)
             raise
         except Exception as exc:  # noqa: BLE001 - a background run must not vanish silently
             log.exception("Background generation failed for %s", course_id)
@@ -205,6 +205,31 @@ class CourseService:
                 self.storage.save_course(record)
             except Exception:  # pragma: no cover
                 pass
+
+    async def cancel_generation(self, course_id: str) -> RunInfo | None:
+        """Stop the background run so that it makes no further AI calls.
+
+        Chapters already saved stay on disk, so the run can be resumed. Blocking
+        (`mode=sync`) runs have no task to cancel.
+        """
+        self.storage.load_course(course_id)  # 404 for an unknown course
+        task = self._jobs.get(course_id)
+        if task is None or task.done():
+            raise ConflictError("No background generation is running for this course")
+
+        task.cancel()
+        # Marked here too: a task cancelled before it first runs never reaches
+        # the handler in `_run_job`.
+        self._mark_cancelled(course_id)
+        await asyncio.wait({task})
+        log.info("Cancelled generation for %s", course_id)
+        return self.job_state(course_id)
+
+    def _mark_cancelled(self, course_id: str) -> None:
+        record = self.storage.load_course(course_id)
+        record.status = "cancelled"
+        self.storage.save_course(record)
+        self._patch_run(course_id, state="cancelled", finished_at=utc_now_iso(), eta_seconds=None)
 
     def job_state(self, course_id: str) -> RunInfo | None:
         try:

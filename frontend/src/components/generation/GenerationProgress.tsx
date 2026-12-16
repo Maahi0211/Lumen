@@ -3,17 +3,17 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { AnimatePresence, motion } from "framer-motion";
-import { ArrowRight, RotateCcw, Sparkles } from "lucide-react";
+import { ArrowRight, RotateCcw, Sparkles, X } from "lucide-react";
 import { Button } from "@/components/ui/Button";
 import { StepHeader } from "@/components/ui/StepHeader";
 import { ProgressRing } from "./ProgressRing";
 import { StageList } from "./StageList";
 import { getCourse } from "@/lib/api/courses";
-import { generateCourse } from "@/lib/api/generation";
+import { cancelGeneration, generateCourse } from "@/lib/api/generation";
 import { ApiError } from "@/lib/api/client";
 import { deriveStages, formatEta } from "@/lib/generation/stages";
 import { useCourseDraft } from "@/lib/state/course-draft";
-import type { CourseDetail } from "@/lib/types/course";
+import type { CourseDetail, GenerateRequest } from "@/lib/types/course";
 
 const POLL_INTERVAL_MS = 2000;
 
@@ -23,18 +23,19 @@ export function GenerationProgress({ courseId }: { courseId: string }) {
   const [detail, setDetail] = useState<CourseDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [retrying, setRetrying] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const startedRef = useRef(false);
 
   const view = useMemo(() => deriveStages(detail), [detail]);
 
   /** Fired once per course; a reload just resumes polling. */
   const start = useCallback(
-    async (force: boolean) => {
+    async (force: boolean, payload: GenerateRequest = {}) => {
       const flag = `course-creator:generating:${courseId}`;
       if (!force && window.sessionStorage.getItem(flag) === "1") return;
       window.sessionStorage.setItem(flag, "1");
       try {
-        await generateCourse(courseId, force ? { force: true } : {});
+        await generateCourse(courseId, payload);
       } catch (caught) {
         setError(
           caught instanceof ApiError
@@ -59,7 +60,10 @@ export function GenerationProgress({ courseId }: { courseId: string }) {
         update({ courseId: next.course.course_id, documentId: next.course.document_id });
         if (!startedRef.current) {
           startedRef.current = true;
-          if (next.course.status !== "ready") void start(false);
+          // A cancelled run only restarts when the user asks for it.
+          if (next.course.status !== "ready" && next.course.run?.state !== "cancelled") {
+            void start(false);
+          }
         }
       } catch (caught) {
         if (cancelled || caught instanceof DOMException) return;
@@ -95,8 +99,29 @@ export function GenerationProgress({ courseId }: { courseId: string }) {
   const handleRetry = async () => {
     setRetrying(true);
     setError(null);
-    await start(true);
+    await start(true, { force: true });
     setRetrying(false);
+  };
+
+  const handleResume = async () => {
+    setRetrying(true);
+    setError(null);
+    await start(true, { resume: true });
+    setRetrying(false);
+  };
+
+  const handleCancel = async () => {
+    setCancelling(true);
+    try {
+      await cancelGeneration(courseId);
+      setDetail(await getCourse(courseId));
+    } catch (caught) {
+      // 409: the run ended before the click landed; polling shows how.
+      if (!(caught instanceof ApiError && caught.status === 409)) {
+        setError(caught instanceof ApiError ? caught.message : "Could not cancel generation.");
+      }
+    }
+    setCancelling(false);
   };
 
   return (
@@ -136,7 +161,7 @@ export function GenerationProgress({ courseId }: { courseId: string }) {
           ) : null}
             </motion.div>
           </AnimatePresence>
-          {!view.finished && formatEta(view.etaSeconds) ? (
+          {!view.finished && !view.cancelled && formatEta(view.etaSeconds) ? (
             <p className="mt-3 text-[13px] text-ink-400">{formatEta(view.etaSeconds)}</p>
           ) : null}
         </div>
@@ -167,6 +192,12 @@ export function GenerationProgress({ courseId }: { courseId: string }) {
                   <br />
                   Opening the editor…
                 </>
+              ) : view.cancelled ? (
+                <>
+                  Generation was cancelled.
+                  <br />
+                  Finished chapters are kept — resume to write the rest.
+                </>
               ) : canOpenEditor ? (
                 <>
                   The first chapters are ready to edit.
@@ -182,12 +213,26 @@ export function GenerationProgress({ courseId }: { courseId: string }) {
               )}
             </p>
           </div>
-          {canOpenEditor && documentId ? (
-            <Button onClick={() => router.push(`/editor/${documentId}`)}>
-              {view.finished ? "Open editor" : "Start editing"}
-              <ArrowRight size={13} />
-            </Button>
-          ) : null}
+          <div className="flex flex-wrap items-center gap-2">
+            {view.cancellable ? (
+              <Button variant="outline" size="sm" onClick={handleCancel} disabled={cancelling}>
+                <X size={13} />
+                {cancelling ? "Cancelling…" : "Cancel generation"}
+              </Button>
+            ) : null}
+            {view.cancelled ? (
+              <Button variant="outline" size="sm" onClick={handleResume} disabled={retrying}>
+                <RotateCcw size={13} />
+                {retrying ? "Resuming…" : "Resume generation"}
+              </Button>
+            ) : null}
+            {canOpenEditor && documentId ? (
+              <Button onClick={() => router.push(`/editor/${documentId}`)}>
+                {view.finished ? "Open editor" : "Start editing"}
+                <ArrowRight size={13} />
+              </Button>
+            ) : null}
+          </div>
         </div>
       )}
 
