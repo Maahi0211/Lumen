@@ -37,10 +37,37 @@ class PdfService:
         path.write_text(self.render_html(document), encoding="utf-8")
         return path
 
+    async def _export_reportlab(self, document: CourseDocument, pdf_path: Path) -> Path:
+        """Pure-Python export: no browser needed."""
+        import asyncio
+
+        from app.render.pdf_renderer import render_document_pdf
+
+        template = load_template(document.template_id)
+        course_dir = self.storage.course_dir(document.course_id)
+        try:
+            await asyncio.to_thread(
+                render_document_pdf, document, template, course_dir, pdf_path
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise RenderError(f"PDF rendering failed: {exc}") from exc
+        if not pdf_path.exists() or pdf_path.stat().st_size == 0:
+            raise RenderError("PDF rendering produced an empty file")
+        log.info(
+            "Exported %s with reportlab (%s pages, %.1f KB)",
+            pdf_path,
+            len(document.pages),
+            pdf_path.stat().st_size / 1024,
+        )
+        return pdf_path
+
     async def export_pdf(self, document: CourseDocument) -> Path:
         html_path = self.write_html(document)
         pdf_path = self.storage.pdf_path(document.course_id)
         pdf_path.parent.mkdir(parents=True, exist_ok=True)
+
+        if self.settings.pdf_engine == "reportlab":
+            return await self._export_reportlab(document, pdf_path)
 
         try:
             from playwright.async_api import async_playwright

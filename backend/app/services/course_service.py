@@ -59,6 +59,10 @@ from app.services.storage_service import StorageService, get_storage
 log = get_logger(__name__)
 
 
+class _ReviewDisabled(Exception):
+    """Internal: unwinds out of the review block when ENABLE_REVIEW=false."""
+
+
 class CourseService:
     def __init__(
         self,
@@ -262,7 +266,17 @@ class CourseService:
 
             # --- research (concurrent, cached) ------------------------------
             research_map = {}
-            if not request.skip_research:
+            ungrounded = (
+                self.settings.skip_ungrounded_research
+                and not self.ai.is_mock
+                and not self.settings.provider_spec.responses_api
+                and not request.deep_research_chapter_ids
+            )
+            if ungrounded:
+                log.info(
+                    "Skipping research: provider '%s' has no web search", self.settings.provider
+                )
+            if not request.skip_research and not ungrounded:
                 record.status = "researching"
                 self.storage.save_course(record)
                 research_map = await self.research.research_chapters(
@@ -480,6 +494,8 @@ class CourseService:
         review: ChapterReview | None = None
         revisions = 0
         try:
+            if not self.settings.enable_review:
+                raise _ReviewDisabled
             review = await self.reviewer.review_chapter(
                 blueprint=blueprint,
                 chapter=chapter,
@@ -510,6 +526,8 @@ class CourseService:
                     blocks=blocks,
                     continuity=continuity,
                 )
+        except _ReviewDisabled:
+            pass
         except Exception as exc:  # noqa: BLE001 - review is advisory, not fatal
             log.warning("Review failed for %s: %s", chapter.id, exc)
 

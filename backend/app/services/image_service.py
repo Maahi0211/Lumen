@@ -121,6 +121,10 @@ class ImageService:
 
         if not targets:
             return 0
+        cap = self.settings.max_images
+        if cap and len(targets) > cap:
+            log.info("Capping images at %s of %s (MAX_IMAGES)", cap, len(targets))
+            targets = targets[:cap]
 
         limiter = get_limiter("image", self.settings.concurrency_for("image"))
 

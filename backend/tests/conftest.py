@@ -17,6 +17,13 @@ os.environ["OPENAI_API_KEY"] = ""
 os.environ["DATA_DIR"] = _TMP_DATA
 os.environ["ENABLE_IMAGE_GENERATION"] = "true"
 os.environ["MAX_REVIEW_REVISIONS"] = "0"
+# Tests must not inherit the speed profile from a developer's .env.
+os.environ["ENABLE_REVIEW"] = "true"
+os.environ["CONTINUITY_PASS"] = "true"
+os.environ["SKIP_UNGROUNDED_RESEARCH"] = "false"
+os.environ["MAX_IMAGES"] = "0"
+os.environ["REASONING_EFFORT"] = ""
+os.environ["AI_PROVIDER"] = "openai"
 os.environ["LOG_LEVEL"] = "WARNING"
 
 import pytest  # noqa: E402

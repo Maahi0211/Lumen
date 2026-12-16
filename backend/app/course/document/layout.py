@@ -448,4 +448,20 @@ def flow_blocks(blocks: list[Block]) -> list[list[Block]]:
 
     if current:
         pages.append(current)
+    _ensure_unique_ids(pages)
     return pages
+
+
+def _ensure_unique_ids(pages: list[list[Block]]) -> None:
+    """Block ids must be unique across the document (they are React keys and the
+    handles AI patches use). Re-flowing an already-split block can mint a second
+    `<id>_c1`, so later duplicates get a numeric suffix."""
+    seen: set[str] = set()
+    for page in pages:
+        for block in page:
+            if block.id in seen:
+                base, n = block.id, 2
+                while f"{base}_{n}" in seen:
+                    n += 1
+                block.id = f"{base}_{n}"
+            seen.add(block.id)

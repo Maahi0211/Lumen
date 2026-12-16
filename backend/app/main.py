@@ -26,13 +26,13 @@ async def lifespan(app: FastAPI):
         settings.app_name,
         settings.app_version,
         settings.data_dir,
-        "mock" if settings.use_mock_ai else "openai",
+        "mock" if settings.use_mock_ai else settings.provider,
         settings.research_mode,
     )
     if settings.use_mock_ai:
         log.warning(
-            "No OPENAI_API_KEY configured (or MOCK_OPENAI=true): generation will "
-            "return offline placeholder content."
+            "No API key configured (OPENAI/CLAUDE/GEMINI/GROK_API_KEY) or "
+            "MOCK_OPENAI=true: generation will return offline placeholder content."
         )
     yield
 

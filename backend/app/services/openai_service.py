@@ -158,6 +158,27 @@ class OpenAIClient(AIClient):
         self.settings = settings or get_settings()
         self._client = None
         self._unavailable_models: set[str] = set()
+        self._reasoning_rejected = False
+        self._image_unavailable: str | None = None
+
+    async def _chat(self, **kwargs: Any):
+        """chat.completions.create with the configured reasoning effort.
+
+        If the model rejects `reasoning_effort` we drop it for the rest of the run.
+        """
+        effort = self.settings.reasoning_effort
+        if effort and not self._reasoning_rejected:
+            try:
+                return await self.client.chat.completions.create(
+                    reasoning_effort=effort, **kwargs
+                )
+            except Exception as exc:  # noqa: BLE001
+                if _status_of(exc) == 400 and "reasoning" in str(exc).lower():
+                    log.warning("Model rejected reasoning_effort=%s - disabling it", effort)
+                    self._reasoning_rejected = True
+                else:
+                    raise
+        return await self.client.chat.completions.create(**kwargs)
 
     # --- plumbing ---------------------------------------------------------
     @property
@@ -167,15 +188,17 @@ class OpenAIClient(AIClient):
                 from openai import AsyncOpenAI
             except ImportError as exc:  # pragma: no cover
                 raise AIServiceError("The `openai` package is not installed") from exc
-            if not self.settings.openai_api_key:
-                raise AIServiceError("OPENAI_API_KEY is not configured")
+            if not self.settings.active_api_key:
+                raise AIServiceError(
+                    f"No API key configured for provider '{self.settings.provider}'"
+                )
             kwargs: dict[str, Any] = {
-                "api_key": self.settings.openai_api_key,
+                "api_key": self.settings.active_api_key,
                 "timeout": self.settings.request_timeout,
                 "max_retries": 0,  # we handle retries ourselves
             }
-            if self.settings.openai_base_url:
-                kwargs["base_url"] = self.settings.openai_base_url
+            if self.settings.active_base_url:
+                kwargs["base_url"] = self.settings.active_base_url
             self._client = AsyncOpenAI(**kwargs)
         return self._client
 
@@ -300,11 +323,12 @@ class OpenAIClient(AIClient):
                     {"role": "system", "content": system_prompt},
                     {"role": "user", "content": user},
                 ],
-                "response_format": response_format,
             }
+            if response_format and self.settings.provider_spec.json_schema:
+                kwargs["response_format"] = response_format
             if max_output_tokens:
                 kwargs["max_completion_tokens"] = max_output_tokens
-            completion = await self.client.chat.completions.create(**kwargs)
+            completion = await self._chat(**kwargs)
             usage = getattr(completion, "usage", None)
             return completion.choices[0].message.content or ""
 
@@ -325,9 +349,16 @@ class OpenAIClient(AIClient):
         failed = True
         try:
             try:
-                raw, retries = await self._with_retries(
-                    label, phase, lambda: call(schema_format, system, model_name)
-                )
+                if not self.settings.provider_spec.json_schema:
+                    # No native schema mode (e.g. Claude's compat endpoint): put the
+                    # schema in the prompt and rely on tolerant JSON extraction.
+                    raw, retries = await self._with_retries(
+                        label, phase, lambda: call({}, system_with_schema, model_name)
+                    )
+                else:
+                    raw, retries = await self._with_retries(
+                        label, phase, lambda: call(schema_format, system, model_name)
+                    )
             except AIServiceError as exc:
                 if self._is_missing_model_error(exc) and model_name != self.settings.fallback_model:
                     log.warning(
@@ -408,6 +439,19 @@ class OpenAIClient(AIClient):
             metrics.call_started()
 
         want_structured = schema is not None and self.settings.single_call_research
+
+        if not self.settings.provider_spec.responses_api:
+            return await self._research_via_chat(
+                prompt=prompt,
+                instructions=instructions,
+                schema=schema if want_structured else None,
+                model_name=model_name,
+                requested=requested,
+                label=label,
+                phase=phase,
+                started=started,
+                metrics=metrics,
+            )
 
         async def call(tools: list[dict[str, Any]] | None, structured_output: bool):
             kwargs: dict[str, Any] = {
@@ -491,6 +535,79 @@ class OpenAIClient(AIClient):
             if metrics:
                 metrics.call_finished()
 
+    async def _research_via_chat(
+        self,
+        *,
+        prompt: str,
+        instructions: str,
+        schema: type[BaseModel] | None,
+        model_name: str,
+        requested: str,
+        label: str,
+        phase: str,
+        started: float,
+        metrics: Any,
+    ) -> ResearchResult:
+        """Research for providers without a hosted web-search tool.
+
+        Falls back to an ungrounded chat call: notes come from the model's own
+        knowledge and no citations are returned.
+        """
+        system = instructions
+        if schema is not None:
+            system += (
+                "\n\nReturn a single JSON object that conforms to this JSON Schema:\n"
+                + schema_hint(schema)
+            )
+
+        async def call(name: str):
+            kwargs: dict[str, Any] = {
+                "model": name,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": prompt},
+                ],
+            }
+            if schema is not None and self.settings.provider_spec.json_schema:
+                kwargs["response_format"] = {"type": "json_object"}
+            return await self._chat(**kwargs)
+
+        retries = 0
+        completion = None
+        try:
+            try:
+                completion, retries = await self._with_retries(label, phase, lambda: call(model_name))
+            except AIServiceError as exc:
+                if self._is_missing_model_error(exc) and model_name != self.settings.fallback_model:
+                    self._unavailable_models.add(requested)
+                    model_name = self.settings.fallback_model
+                    completion, retries = await self._with_retries(
+                        label, phase, lambda: call(model_name)
+                    )
+                else:
+                    raise
+            text = completion.choices[0].message.content or ""
+            payload: dict[str, Any] | None = None
+            if schema is not None:
+                try:
+                    payload = extract_json_object(text)
+                except AIServiceError:
+                    payload = None  # caller shapes the notes in a second call
+            return ResearchResult(
+                text=text, citations=[], model=model_name, mode="fast", structured=payload
+            )
+        finally:
+            self._record(
+                kind="research",
+                purpose=label,
+                model=model_name,
+                started=started,
+                retries=retries,
+                usage=getattr(completion, "usage", None),
+            )
+            if metrics:
+                metrics.call_finished()
+
     @staticmethod
     def _response_text(response: Any) -> str:
         text = getattr(response, "output_text", None)
@@ -523,22 +640,41 @@ class OpenAIClient(AIClient):
     async def image(
         self, *, prompt: str, size: str | None = None, phase: str = "image"
     ) -> bytes:
+        if not self.settings.image_model:
+            raise AIServiceError(
+                f"Provider '{self.settings.provider}' has no image generation; "
+                "set LLM_IMAGE_MODEL or use another provider for images"
+            )
+        if self._image_unavailable:
+            # An earlier call proved the image model is missing: don't burn one
+            # failing request per remaining image block.
+            raise AIServiceError(self._image_unavailable)
         started = time.perf_counter()
         metrics = current_metrics()
         if metrics:
             metrics.call_started()
 
         async def call():
-            return await self.client.images.generate(
-                model=self.settings.image_model,
-                prompt=prompt,
-                size=size or self.settings.image_size,
-                n=1,
-            )
+            kwargs: dict[str, Any] = {
+                "model": self.settings.image_model,
+                "prompt": prompt,
+                "n": 1,
+            }
+            if self.settings.provider_spec.image_size:
+                kwargs["size"] = size or self.settings.image_size
+            return await self.client.images.generate(**kwargs)
 
         retries = 0
         try:
-            response, retries = await self._with_retries("image", phase, call)
+            try:
+                response, retries = await self._with_retries("image", phase, call)
+            except AIServiceError as exc:
+                text = str(exc).lower()
+                if "404" in text or any(m in text for m in _MISSING_MODEL_MARKERS):
+                    self._image_unavailable = (
+                        f"Image model '{self.settings.image_model}' is unavailable: {exc}"
+                    )
+                raise
             item = response.data[0]
             b64 = getattr(item, "b64_json", None)
             if b64:
@@ -578,9 +714,14 @@ def get_ai_client() -> AIClient:
         if settings.use_mock_ai:
             from app.services.mock_ai import MockAIClient
 
-            reason = "MOCK_OPENAI=true" if settings.mock_openai else "no OPENAI_API_KEY set"
+            reason = "MOCK_OPENAI=true" if settings.mock_openai else "no API key set"
             log.warning("Using the offline mock AI client (%s).", reason)
             _client = MockAIClient(settings)
+        elif settings.provider == "claude_code":
+            from app.services.claude_code_client import ClaudeCodeClient
+
+            log.info("Using Claude Code mode (local `claude` CLI, no API key).")
+            _client = ClaudeCodeClient(settings)
         else:
             _client = OpenAIClient(settings)
     return _client
